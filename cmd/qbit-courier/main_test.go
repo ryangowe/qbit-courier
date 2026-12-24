@@ -56,17 +56,99 @@ func TestConfigTargets(t *testing.T) {
 	}
 }
 
-func TestExampleConfig(t *testing.T) {
-	raw, err := os.ReadFile("../../config.example.toml")
+func TestReadmeConfig(t *testing.T) {
+	_, rest, _ := strings.Cut(read(t, "../../README.md"), "```toml\n")
+	body, _, ok := strings.Cut(rest, "```")
+	if !ok {
+		t.Fatal("no toml block in README.md")
+	}
+	cfg, err := parseConfig([]byte(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := parseConfig(raw); err != nil {
+	// 用户会直接拷贝这份配置，不能因此迁移全部历史数据。
+	if cfg.CompletedAfter != nil {
+		t.Fatal("completed_after must stay commented out in README.md")
+	}
+}
+
+func TestCreateConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := createConfig(path); err != nil {
 		t.Fatal(err)
 	}
-	// README 内联了同一份配置，两者必须保持一致。
-	if !strings.Contains(read(t, "../../README.md"), "```toml\n"+string(raw)+"```") {
-		t.Fatal("README.md is out of sync with config.example.toml")
+	// 用户填写之前不能开始工作，也不能写入截止时间。
+	if _, _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), "at least one target") {
+		t.Fatalf("err = %v", err)
+	}
+	if read(t, path) != defaultConfig {
+		t.Fatal("unedited config was changed")
+	}
+	edited := strings.Replace(defaultConfig, "deliver_targets = []", `deliver_targets = ["/data/tv"]`, 1)
+	write(t, path, edited)
+	if err := createConfig(path); err != nil || read(t, path) != edited {
+		t.Fatalf("existing config was overwritten, err = %v", err)
+	}
+	_, cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(*cfg.CompletedAfter).Abs() > time.Minute {
+		t.Fatalf("completed_after = %v", cfg.CompletedAfter)
+	}
+	if want := "completed_after = " + cfg.CompletedAfter.Format(time.RFC3339) + "\n" + edited; read(t, path) != want {
+		t.Fatalf("got:\n%s", read(t, path))
+	}
+}
+
+func TestCompletedAfter(t *testing.T) {
+	src, dst, files := fixture(t)
+	now := time.Now().Unix()
+	fake := &fakeQBit{files: files, torrents: []Torrent{
+		{Hash: "old", Category: "tv", State: "stalledUP", SavePath: src, AddedOn: now - 200, CompletionOn: now - 100},
+		{Hash: "unknown", Category: "tv", State: "stalledUP", SavePath: src, AddedOn: now - 100, CompletionOn: -1},
+		{Hash: "new", Category: "tv", State: "stalledUP", SavePath: src, AddedOn: now - 200, CompletionOn: now + 100},
+	}}
+	_, path := startCourier(t, fake, dst, "secret")
+	epoch := read(t, path)
+	write(t, path, strings.Replace(epoch, "completed_after = 1970-01-01T00:00:00Z\n", "", 1))
+
+	c, err := newCourier(path, new(slog.LevelVar))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamped := read(t, path)
+	if !strings.HasPrefix(stamped, "completed_after = ") || string(c.raw) != stamped {
+		t.Fatalf("config was not stamped:\n%s", stamped)
+	}
+	c.poll(t.Context())
+	if fake.torrents[0].Tags != "" || fake.torrents[1].Tags != "" || !fake.torrents[2].hasTag("delivered") {
+		t.Fatalf("torrents = %+v", fake.torrents)
+	}
+	// 重启后沿用已写入的时间。
+	if _, err := newCourier(path, new(slog.LevelVar)); err != nil || read(t, path) != stamped {
+		t.Fatalf("restart changed the config, err = %v", err)
+	}
+	// 改为更早的时间后迁移历史数据。
+	write(t, path, epoch)
+	c.reload()
+	c.poll(t.Context())
+	if !fake.torrents[0].hasTag("delivered") || !fake.torrents[1].hasTag("delivered") {
+		t.Fatalf("history was not delivered: %+v", fake.torrents)
+	}
+}
+
+func TestStampRequiresWritableConfig(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	path := filepath.Join(t.TempDir(), "config.toml")
+	write(t, path, "deliver_targets = [\"/data/tv\"]"+qbitSection)
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newCourier(path, new(slog.LevelVar)); err == nil || !strings.Contains(err.Error(), "completed_after") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
@@ -283,7 +365,7 @@ func startCourier(t *testing.T, fake *fakeQBit, target, password string) (*Couri
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 	path := filepath.Join(t.TempDir(), "config.toml")
-	write(t, path, fmt.Sprintf("[deliver_targets]\ntv = %q\n[qbittorrent]\nurl = %q\nusername = \"admin\"\npassword = %q\n", target, srv.URL, password))
+	write(t, path, fmt.Sprintf("completed_after = 1970-01-01T00:00:00Z\n[deliver_targets]\ntv = %q\n[qbittorrent]\nurl = %q\nusername = \"admin\"\npassword = %q\n", target, srv.URL, password))
 	c, err := newCourier(path, new(slog.LevelVar))
 	if err != nil {
 		t.Fatal(err)

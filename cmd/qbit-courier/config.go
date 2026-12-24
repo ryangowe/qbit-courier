@@ -23,6 +23,7 @@ type Config struct {
 	DeliverMethod  string            `toml:"deliver_method"`
 	DeliverTargets Targets           `toml:"deliver_targets"`
 	DeliveredTag   string            `toml:"delivered_tag"`
+	CompletedAfter *time.Time        `toml:"completed_after"` // 未设置时为 nil，见 loadConfig
 	PollInterval   time.Duration     `toml:"poll_interval"`
 	LogLevel       slog.Level        `toml:"log_level"`
 	QBittorrent    QBitConfig        `toml:"qbittorrent"`
@@ -68,6 +69,78 @@ func (t *Targets) UnmarshalTOML(data any) error {
 	}
 	*t = out
 	return nil
+}
+
+// defaultConfig 只包含需要用户填写的内容，完整的参考配置在 README 中。
+// 不含 completed_after：等用户填好后由 loadConfig 写入。
+const defaultConfig = `# 保存后自动生效，全部配置项见 README
+
+# copy | reflink | hardlink
+deliver_method = "copy"
+
+# 要监听的 category，以及文件递交到哪里
+deliver_targets = []
+
+[qbittorrent]
+url = "http://qbittorrent:8080"
+# 使用 api_key（qBittorrent 5.2+），或用户名和密码
+api_key = ""
+username = ""
+password = ""
+`
+
+// createConfig 在配置文件不存在时生成默认配置。
+func createConfig(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	slog.Info("created default config, please edit it", "path", path)
+	_, err = f.WriteString(defaultConfig)
+	return errors.Join(err, f.Close())
+}
+
+// loadConfig 读取并解析配置。没有 completed_after 时视为首次运行，将当前时间写入配置文件。
+// 只要文件可读就会返回其内容，即使配置无效。
+func loadConfig(path string) ([]byte, *Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg, err := parseConfig(raw)
+	if err != nil || cfg.CompletedAfter != nil {
+		return raw, cfg, err
+	}
+	stamped, cfg, err := stampConfig(raw, time.Now().Truncate(time.Second))
+	if err == nil {
+		err = overwrite(path, stamped)
+	}
+	if err != nil {
+		// 不能只在内存中使用当前时间，否则每次重启都会漏掉停机期间完成的种子。
+		return raw, nil, fmt.Errorf("completed_after: not set and cannot be written automatically: %w", err)
+	}
+	slog.Info("completed_after was not set, wrote the current time to the config", "completed_after", *cfg.CompletedAfter)
+	return stamped, cfg, nil
+}
+
+// stampConfig 在文件开头插入 completed_after，其余内容原样保留。
+func stampConfig(raw []byte, now time.Time) ([]byte, *Config, error) {
+	out := append([]byte("completed_after = "+now.Format(time.RFC3339)+"\n"), raw...)
+	cfg, err := parseConfig(out)
+	return out, cfg, err
+}
+
+// overwrite 原地写入比原文件更长的内容。不用 rename，以支持单独挂载配置文件并保留其属主和权限。
+func overwrite(path string, content []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(content)
+	return errors.Join(err, f.Sync(), f.Close())
 }
 
 func parseConfig(raw []byte) (*Config, error) {

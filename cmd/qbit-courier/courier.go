@@ -35,14 +35,14 @@ type Courier struct {
 	retries   map[string]retry  // 递交失败的种子
 	authUntil time.Time
 	offline   bool
+	skipped   int // 上一轮因早于 completed_after 而跳过的种子数
 }
 
 func newCourier(path string, level *slog.LevelVar) (*Courier, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
+	raw, cfg, err := loadConfig(path)
+	if raw == nil {
 		return nil, err
 	}
-	cfg, err := parseConfig(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
@@ -55,6 +55,7 @@ func (c *Courier) apply(cfg *Config) {
 	c.cfg = cfg
 	c.qbit = newQBit(cfg.QBittorrent)
 	c.level.Set(cfg.LogLevel)
+	c.skipped = 0
 	c.resetRetries()
 	for category, target := range cfg.DeliverTargets {
 		slog.Info("watching", "category", category, "target", target, "method", cfg.DeliverMethod)
@@ -83,8 +84,10 @@ func (c *Courier) reload() {
 	if bytes.Equal(raw, c.raw) {
 		return
 	}
-	c.raw = raw
-	cfg, err := parseConfig(raw)
+	raw, cfg, err := loadConfig(c.path)
+	if raw != nil {
+		c.raw = raw
+	}
 	if err != nil {
 		slog.Error("invalid config, keeping the current one", "err", err)
 		return
@@ -134,6 +137,7 @@ func (c *Courier) poll(ctx context.Context) {
 // scan 执行一轮检查。仅 qbit 通信失败时返回错误，单个种子递交失败不影响其他种子。
 func (c *Courier) scan(ctx context.Context) error {
 	seen := map[string]bool{}
+	skipped := 0
 	for category, target := range c.cfg.DeliverTargets {
 		torrents, err := c.qbit.completed(ctx, category)
 		if err != nil {
@@ -145,11 +149,19 @@ func (c *Courier) scan(ctx context.Context) error {
 			if t.Category != category || t.hasTag(c.cfg.DeliveredTag) || !t.ready() {
 				continue
 			}
+			if t.completedAt().Before(*c.cfg.CompletedAfter) {
+				skipped++
+				continue
+			}
 			if err := c.handle(ctx, t, target); err != nil {
 				return err
 			}
 		}
 	}
+	if skipped != c.skipped && skipped > 0 {
+		slog.Info("skipped torrents completed before completed_after", "count", skipped, "completed_after", *c.cfg.CompletedAfter)
+	}
+	c.skipped = skipped
 	// 忘记已从 qbit 移除的种子。
 	for hash := range c.retries {
 		if !seen[hash] {

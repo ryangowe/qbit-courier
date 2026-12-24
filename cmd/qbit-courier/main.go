@@ -23,6 +23,9 @@ func main() {
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 
+	if err := createConfig(*path); err != nil {
+		slog.Error("cannot create default config", "err", err)
+	}
 	if courier := waitCourier(ctx, *path, level); courier != nil {
 		courier.run(ctx, hup)
 	}

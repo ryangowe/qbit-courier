@@ -2,5 +2,4 @@
 !cmd
 !go.mod
 !go.sum
-!config.example.toml
 !root

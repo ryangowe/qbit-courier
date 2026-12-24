@@ -1,11 +1,6 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
 
-if [[ ! -e /config/config.toml ]]; then
-    echo "[qbit-courier] creating default /config/config.toml, please edit it"
-    cp /defaults/config.toml /config/config.toml
-fi
-
 if [[ -z ${LSIO_NON_ROOT_USER} ]]; then
     lsiown -R abc:abc /config
 fi
