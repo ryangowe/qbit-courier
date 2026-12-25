@@ -76,6 +76,19 @@ func (q *QBit) completed(ctx context.Context, category string) ([]Torrent, error
 	return list, err
 }
 
+// categories 返回 qbit 中所有 category 的名字，子分类为完整名称，如 tv/anime。
+func (q *QBit) categories(ctx context.Context) (map[string]bool, error) {
+	var raw map[string]json.RawMessage
+	if err := q.call(ctx, http.MethodGet, "torrents/categories", nil, &raw); err != nil {
+		return nil, err
+	}
+	names := make(map[string]bool, len(raw))
+	for name := range raw {
+		names[name] = true
+	}
+	return names, nil
+}
+
 func (q *QBit) files(ctx context.Context, hash string) ([]TorrentFile, error) {
 	var list []TorrentFile
 	query := url.Values{"hash": {hash}}

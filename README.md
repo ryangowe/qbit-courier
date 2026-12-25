@@ -53,12 +53,12 @@ log_level = "info" # debug | info | warn | error
 # 要监听的 category，以及文件递交到哪里
 #
 # 写法一：只写路径，文件夹名就是 category
-deliver_targets = ["/data/media/movies", "/data/media/tv"]
+deliver_targets = ["/data/games", "/data/courses"]
 #
 # 写法二：逐个指定 category 的路径
 # [deliver_targets]
-# movies = "/data/media/电影"
-# tv = "/data/media/剧集"
+# games = "/data/游戏"
+# courses = "/data/课程"
 
 [qbittorrent]
 url = "http://qbittorrent:8080"
@@ -85,6 +85,6 @@ password = ""
 ## 说明
 
 - 目标目录需事先创建。
-- 移除种子的 `delivered` tag 可重新递交。
+- 带有 `delivered` tag 的种子不再处理；补选文件后，移除 tag 即可重新递交。
 - 目标目录中已有的文件不会被覆盖。
-- 子分类需单独配置，如 `"tv/anime" = "/data/media/动画"`。
+- 子分类需单独配置，如 `"games/switch" = "/data/games-switch"`。

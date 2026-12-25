@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,6 +22,28 @@ const stagingName = ".qbit-courier"
 // copyChunk 决定复制大文件时检查退出信号的粒度。
 const copyChunk = 64 << 20
 
+// progressInterval 是复制进度日志的最小间隔。
+const progressInterval = time.Minute
+
+var errSourceMissing = errors.New("source file not found")
+
+// progress 统计一个种子的复制进度，并定期输出日志。
+type progress struct {
+	log         *slog.Logger
+	done, total int64
+	next        time.Time
+}
+
+func (p *progress) add(n int64) {
+	p.done += n
+	if now := time.Now(); p.done < p.total && !now.Before(p.next) {
+		p.next = now.Add(progressInterval)
+		p.log.Info("copying",
+			"progress", fmt.Sprintf("%d%%", int(float64(p.done)/float64(p.total)*100)),
+			"copied_mib", p.done>>20, "total_mib", p.total>>20)
+	}
+}
+
 type item struct {
 	src, dst string
 	staged   string // 为空表示目标已存在，无需再处理
@@ -30,7 +53,7 @@ type item struct {
 //
 // 所有文件先进入暂存目录，全部成功后才 rename 到最终位置，因此目标目录中不会出现不完整的文件。
 // 重复执行是安全的：已递交的文件会被跳过，内容不同的同名文件不会被覆盖。
-func deliver(ctx context.Context, method, srcRoot, target string, files []TorrentFile) error {
+func deliver(ctx context.Context, log *slog.Logger, method, srcRoot, target string, files []TorrentFile) error {
 	// 不自动创建 target：它不存在往往意味着 volume 没有挂载。
 	if st, err := os.Stat(target); err != nil {
 		return fmt.Errorf("target directory: %w", err)
@@ -39,6 +62,7 @@ func deliver(ctx context.Context, method, srcRoot, target string, files []Torren
 	}
 
 	var items []item
+	prog := &progress{log: log, next: time.Now().Add(progressInterval)}
 	for _, f := range files {
 		if f.Priority == 0 {
 			continue
@@ -51,6 +75,9 @@ func deliver(ctx context.Context, method, srcRoot, target string, files []Torren
 		}
 		it := item{src: filepath.Join(srcRoot, f.Name), dst: filepath.Join(target, f.Name)}
 		st, err := os.Lstat(it.src)
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: %s", errSourceMissing, it.src)
+		}
 		if err != nil {
 			return fmt.Errorf("source file: %w", err)
 		}
@@ -66,6 +93,7 @@ func deliver(ctx context.Context, method, srcRoot, target string, files []Torren
 		}
 		if !done {
 			it.staged = filepath.Join(target, stagingName, strconv.Itoa(len(items)))
+			prog.total += f.Size
 		}
 		items = append(items, it)
 	}
@@ -89,7 +117,7 @@ func deliver(ctx context.Context, method, srcRoot, target string, files []Torren
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := place(ctx, method, it.src, it.staged); err != nil {
+		if err := place(ctx, prog, method, it.src, it.staged); err != nil {
 			return fmt.Errorf("%s %s: %w", method, it.src, err)
 		}
 	}
@@ -146,7 +174,7 @@ func alreadyDelivered(method string, src fs.FileInfo, dst string) (bool, error) 
 }
 
 // place 以指定方式在 dst 处生成 src 的副本或链接，dst 必须不存在。
-func place(ctx context.Context, method, src, dst string) error {
+func place(ctx context.Context, prog *progress, method, src, dst string) error {
 	if method == methodHardlink {
 		return os.Link(src, dst)
 	}
@@ -171,7 +199,7 @@ func place(ctx context.Context, method, src, dst string) error {
 		if err := unix.IoctlFileClone(int(out.Fd()), int(in.Fd())); err != nil {
 			return fmt.Errorf("FICLONE: %w", err)
 		}
-	} else if err := copyData(ctx, out, in, st.Size()); err != nil {
+	} else if err := copyData(ctx, prog, out, in, st.Size()); err != nil {
 		return err
 	}
 	if err := out.Sync(); err != nil {
@@ -183,7 +211,7 @@ func place(ctx context.Context, method, src, dst string) error {
 	return os.Chtimes(dst, time.Time{}, st.ModTime())
 }
 
-func copyData(ctx context.Context, out, in *os.File, size int64) error {
+func copyData(ctx context.Context, prog *progress, out, in *os.File, size int64) error {
 	for left := size; left > 0; {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -193,6 +221,7 @@ func copyData(ctx context.Context, out, in *os.File, size int64) error {
 			return err // 源文件变短时为 io.EOF
 		}
 		left -= n
+		prog.add(n)
 	}
 	return nil
 }

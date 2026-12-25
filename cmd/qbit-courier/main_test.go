@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -207,7 +208,7 @@ func TestDeliver(t *testing.T) {
 			src, dst, files := fixture(t)
 			// 第二次执行必须幂等。
 			for range 2 {
-				err := deliver(t.Context(), method, src, dst, files)
+				err := deliver(t.Context(), slog.Default(), method, src, dst, files)
 				if method == methodReflink && errors.Is(err, unix.EOPNOTSUPP) {
 					// 不支持时必须报错，不得退回普通复制。
 					if entries, _ := os.ReadDir(dst); len(entries) != 0 {
@@ -241,13 +242,13 @@ func TestDeliver(t *testing.T) {
 
 func TestDeliverResumesPartialPublish(t *testing.T) {
 	src, dst, files := fixture(t)
-	if err := deliver(t.Context(), methodCopy, src, dst, files); err != nil {
+	if err := deliver(t.Context(), slog.Default(), methodCopy, src, dst, files); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(filepath.Join(dst, "Show/subs/e1.srt")); err != nil {
 		t.Fatal(err)
 	}
-	if err := deliver(t.Context(), methodCopy, src, dst, files); err != nil {
+	if err := deliver(t.Context(), slog.Default(), methodCopy, src, dst, files); err != nil {
 		t.Fatal(err)
 	}
 	if read(t, filepath.Join(dst, "Show/subs/e1.srt")) != "subtitle" {
@@ -288,7 +289,7 @@ func TestDeliverRefuses(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			src, dst, files := fixture(t)
 			tc.setup(t, src, &dst, files)
-			err := deliver(t.Context(), tc.method, src, dst, files)
+			err := deliver(t.Context(), slog.Default(), tc.method, src, dst, files)
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("err = %v, want %q", err, tc.wantErr)
 			}
@@ -308,7 +309,7 @@ func TestDeliverCancelled(t *testing.T) {
 	src, dst, files := fixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := deliver(ctx, methodCopy, src, dst, files); err == nil {
+	if err := deliver(ctx, slog.Default(), methodCopy, src, dst, files); err == nil {
 		t.Fatal("expected an error")
 	}
 	if entries, _ := os.ReadDir(dst); len(entries) != 0 {
@@ -322,6 +323,8 @@ type fakeQBit struct {
 	files    []TorrentFile
 	logins   int
 	tagFails int
+
+	categories map[string]any
 }
 
 func (f *fakeQBit) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -343,6 +346,12 @@ func (f *fakeQBit) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/v2/torrents/info":
 		json.NewEncoder(w).Encode(f.torrents)
+	case "/api/v2/torrents/categories":
+		if f.categories == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		json.NewEncoder(w).Encode(f.categories)
 	case "/api/v2/torrents/files":
 		json.NewEncoder(w).Encode(f.files)
 	case "/api/v2/torrents/addTags":
@@ -471,5 +480,72 @@ func TestAPIKey(t *testing.T) {
 	}
 	if fake.logins != 0 {
 		t.Fatalf("logins = %d, the key must replace the login", fake.logins)
+	}
+}
+
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	buf, old := new(bytes.Buffer), slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return buf
+}
+
+func TestUnknownCategoryWarning(t *testing.T) {
+	const warning = "category does not exist"
+	fake := &fakeQBit{} // 接口不可用时不影响运行，下一轮再检查
+	c, _ := startCourier(t, fake, t.TempDir(), "secret")
+	logs := captureLog(t)
+	c.poll(t.Context())
+	if c.offline || strings.Contains(logs.String(), warning) {
+		t.Fatalf("unexpected result, log: %s", logs)
+	}
+	fake.categories = map[string]any{"tv/sub": map[string]any{}}
+	c.poll(t.Context())
+	c.poll(t.Context())
+	if n := strings.Count(logs.String(), warning); n != 1 {
+		t.Fatalf("warned %d times, want 1: %s", n, logs)
+	}
+	fake.categories["tv"] = map[string]any{}
+	c.apply(c.cfg)
+	c.poll(t.Context())
+	if n := strings.Count(logs.String(), warning); n != 1 {
+		t.Fatalf("warned about an existing category: %s", logs)
+	}
+}
+
+func TestMissingSourceHint(t *testing.T) {
+	src, dst, files := fixture(t)
+	fake := &fakeQBit{files: files, torrents: []Torrent{{Hash: "a", Category: "tv", State: "stalledUP", SavePath: src + "/gone"}}}
+	c, _ := startCourier(t, fake, dst, "secret")
+	logs := captureLog(t)
+	c.poll(t.Context())
+	if !strings.Contains(logs.String(), "path_mapping") || !strings.Contains(logs.String(), "qbit_path="+src+"/gone") {
+		t.Fatalf("no hint in log: %s", logs)
+	}
+}
+
+func TestProgress(t *testing.T) {
+	logs := captureLog(t)
+	p := &progress{log: slog.Default(), total: 200 << 20}
+	p.add(50 << 20)
+	p.add(50 << 20) // 间隔内不重复输出
+	if n := strings.Count(logs.String(), "copying"); n != 1 || !strings.Contains(logs.String(), "progress=25%") {
+		t.Fatalf("log: %s", logs)
+	}
+}
+
+// 补选文件后移除 tag，应只补上新增的文件。
+func TestRedeliverAddedFiles(t *testing.T) {
+	src, dst, files := fixture(t)
+	fake := &fakeQBit{files: files, torrents: []Torrent{{Hash: "a", Category: "tv", State: "stalledUP", SavePath: src}}}
+	c, _ := startCourier(t, fake, dst, "secret")
+	c.poll(t.Context())
+	write(t, filepath.Join(src, "Show/skipped.nfo"), "extra")
+	files[2].Progress, files[2].Priority = 1, 1
+	fake.torrents[0].Tags = ""
+	c.poll(t.Context())
+	if read(t, filepath.Join(dst, "Show/skipped.nfo")) != "extra" || !fake.torrents[0].hasTag("delivered") {
+		t.Fatal("added file was not delivered")
 	}
 }
