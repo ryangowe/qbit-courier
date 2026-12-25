@@ -67,8 +67,8 @@ func TestReadmeConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 用户会直接拷贝这份配置，不能因此迁移全部历史数据。
-	if cfg.CompletedAfter != nil {
-		t.Fatal("completed_after must stay commented out in README.md")
+	if cfg.DeliverSince != nil {
+		t.Fatal("deliver_since must stay commented out in README.md")
 	}
 }
 
@@ -93,36 +93,35 @@ func TestCreateConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if time.Since(*cfg.CompletedAfter).Abs() > time.Minute {
-		t.Fatalf("completed_after = %v", cfg.CompletedAfter)
+	if time.Since(*cfg.DeliverSince).Abs() > time.Minute {
+		t.Fatalf("deliver_since = %v", cfg.DeliverSince)
 	}
-	if want := "completed_after = " + cfg.CompletedAfter.Format(time.RFC3339) + "\n" + edited; read(t, path) != want {
+	if want := "deliver_since = " + cfg.DeliverSince.Format(time.RFC3339) + "\n" + edited; read(t, path) != want {
 		t.Fatalf("got:\n%s", read(t, path))
 	}
 }
 
-func TestCompletedAfter(t *testing.T) {
+func TestDeliverSince(t *testing.T) {
 	src, dst, files := fixture(t)
 	now := time.Now().Unix()
 	fake := &fakeQBit{files: files, torrents: []Torrent{
-		{Hash: "old", Category: "tv", State: "stalledUP", SavePath: src, AddedOn: now - 200, CompletionOn: now - 100},
-		{Hash: "unknown", Category: "tv", State: "stalledUP", SavePath: src, AddedOn: now - 100, CompletionOn: -1},
-		{Hash: "new", Category: "tv", State: "stalledUP", SavePath: src, AddedOn: now - 200, CompletionOn: now + 100},
+		{Hash: "old", Category: "tv", State: "stalledUP", SavePath: src, AddedOn: now - 100},
+		{Hash: "new", Category: "tv", State: "stalledUP", SavePath: src, AddedOn: now + 100},
 	}}
 	_, path := startCourier(t, fake, dst, "secret")
 	epoch := read(t, path)
-	write(t, path, strings.Replace(epoch, "completed_after = 1970-01-01T00:00:00Z\n", "", 1))
+	write(t, path, strings.Replace(epoch, "deliver_since = 1970-01-01T00:00:00Z\n", "", 1))
 
 	c, err := newCourier(path, new(slog.LevelVar))
 	if err != nil {
 		t.Fatal(err)
 	}
 	stamped := read(t, path)
-	if !strings.HasPrefix(stamped, "completed_after = ") || string(c.raw) != stamped {
+	if !strings.HasPrefix(stamped, "deliver_since = ") || string(c.raw) != stamped {
 		t.Fatalf("config was not stamped:\n%s", stamped)
 	}
 	c.poll(t.Context())
-	if fake.torrents[0].Tags != "" || fake.torrents[1].Tags != "" || !fake.torrents[2].hasTag("delivered") {
+	if fake.torrents[0].Tags != "" || !fake.torrents[1].hasTag("delivered") {
 		t.Fatalf("torrents = %+v", fake.torrents)
 	}
 	// 重启后沿用已写入的时间。
@@ -133,7 +132,7 @@ func TestCompletedAfter(t *testing.T) {
 	write(t, path, epoch)
 	c.reload()
 	c.poll(t.Context())
-	if !fake.torrents[0].hasTag("delivered") || !fake.torrents[1].hasTag("delivered") {
+	if !fake.torrents[0].hasTag("delivered") {
 		t.Fatalf("history was not delivered: %+v", fake.torrents)
 	}
 }
@@ -147,7 +146,7 @@ func TestStampRequiresWritableConfig(t *testing.T) {
 	if err := os.Chmod(path, 0o444); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newCourier(path, new(slog.LevelVar)); err == nil || !strings.Contains(err.Error(), "completed_after") {
+	if _, err := newCourier(path, new(slog.LevelVar)); err == nil || !strings.Contains(err.Error(), "deliver_since") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -365,7 +364,7 @@ func startCourier(t *testing.T, fake *fakeQBit, target, password string) (*Couri
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 	path := filepath.Join(t.TempDir(), "config.toml")
-	write(t, path, fmt.Sprintf("completed_after = 1970-01-01T00:00:00Z\n[deliver_targets]\ntv = %q\n[qbittorrent]\nurl = %q\nusername = \"admin\"\npassword = %q\n", target, srv.URL, password))
+	write(t, path, fmt.Sprintf("deliver_since = 1970-01-01T00:00:00Z\n[deliver_targets]\ntv = %q\n[qbittorrent]\nurl = %q\nusername = \"admin\"\npassword = %q\n", target, srv.URL, password))
 	c, err := newCourier(path, new(slog.LevelVar))
 	if err != nil {
 		t.Fatal(err)

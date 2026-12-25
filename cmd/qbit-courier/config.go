@@ -23,7 +23,7 @@ type Config struct {
 	DeliverMethod  string            `toml:"deliver_method"`
 	DeliverTargets Targets           `toml:"deliver_targets"`
 	DeliveredTag   string            `toml:"delivered_tag"`
-	CompletedAfter *time.Time        `toml:"completed_after"` // 未设置时为 nil，见 loadConfig
+	DeliverSince   *time.Time        `toml:"deliver_since"` // 未设置时为 nil，见 loadConfig
 	PollInterval   time.Duration     `toml:"poll_interval"`
 	LogLevel       slog.Level        `toml:"log_level"`
 	QBittorrent    QBitConfig        `toml:"qbittorrent"`
@@ -72,7 +72,7 @@ func (t *Targets) UnmarshalTOML(data any) error {
 }
 
 // defaultConfig 只包含需要用户填写的内容，完整的参考配置在 README 中。
-// 不含 completed_after：等用户填好后由 loadConfig 写入。
+// 不含 deliver_since：等用户填好后由 loadConfig 写入。
 const defaultConfig = `# 保存后自动生效，全部配置项见 README
 
 # copy | reflink | hardlink
@@ -103,7 +103,7 @@ func createConfig(path string) error {
 	return errors.Join(err, f.Close())
 }
 
-// loadConfig 读取并解析配置。没有 completed_after 时视为首次运行，将当前时间写入配置文件。
+// loadConfig 读取并解析配置。没有 deliver_since 时视为首次运行，将当前时间写入配置文件。
 // 只要文件可读就会返回其内容，即使配置无效。
 func loadConfig(path string) ([]byte, *Config, error) {
 	raw, err := os.ReadFile(path)
@@ -111,7 +111,7 @@ func loadConfig(path string) ([]byte, *Config, error) {
 		return nil, nil, err
 	}
 	cfg, err := parseConfig(raw)
-	if err != nil || cfg.CompletedAfter != nil {
+	if err != nil || cfg.DeliverSince != nil {
 		return raw, cfg, err
 	}
 	stamped, cfg, err := stampConfig(raw, time.Now().Truncate(time.Second))
@@ -119,16 +119,16 @@ func loadConfig(path string) ([]byte, *Config, error) {
 		err = overwrite(path, stamped)
 	}
 	if err != nil {
-		// 不能只在内存中使用当前时间，否则每次重启都会漏掉停机期间完成的种子。
-		return raw, nil, fmt.Errorf("completed_after: not set and cannot be written automatically: %w", err)
+		// 不能只在内存中使用当前时间，否则每次重启都会漏掉停机期间添加的种子。
+		return raw, nil, fmt.Errorf("deliver_since: not set and cannot be written automatically: %w", err)
 	}
-	slog.Info("completed_after was not set, wrote the current time to the config", "completed_after", *cfg.CompletedAfter)
+	slog.Info("deliver_since was not set, wrote the current time to the config", "deliver_since", *cfg.DeliverSince)
 	return stamped, cfg, nil
 }
 
-// stampConfig 在文件开头插入 completed_after，其余内容原样保留。
+// stampConfig 在文件开头插入 deliver_since，其余内容原样保留。
 func stampConfig(raw []byte, now time.Time) ([]byte, *Config, error) {
-	out := append([]byte("completed_after = "+now.Format(time.RFC3339)+"\n"), raw...)
+	out := append([]byte("deliver_since = "+now.Format(time.RFC3339)+"\n"), raw...)
 	cfg, err := parseConfig(out)
 	return out, cfg, err
 }

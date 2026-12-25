@@ -43,9 +43,9 @@ deliver_method = "copy"
 # 递交完成后给种子打上的 tag
 delivered_tag = "delivered"
 
-# 只递交在此时间之后下载完成的种子，程序首次运行时会自动设置为当前时间
+# 只递交在此时间之后添加到 qBittorrent 的种子，程序首次运行时会自动设置为当前时间
 # 要迁移历史数据，可设为更早的时间：
-# completed_after = 1970-01-01
+# deliver_since = 1970-01-01
 
 poll_interval = "30s"
 log_level = "info" # debug | info | warn | error

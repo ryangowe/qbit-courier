@@ -35,7 +35,7 @@ type Courier struct {
 	retries   map[string]retry  // 递交失败的种子
 	authUntil time.Time
 	offline   bool
-	skipped   int // 上一轮因早于 completed_after 而跳过的种子数
+	skipped   int // 上一轮因早于 deliver_since 而跳过的种子数
 }
 
 func newCourier(path string, level *slog.LevelVar) (*Courier, error) {
@@ -149,7 +149,7 @@ func (c *Courier) scan(ctx context.Context) error {
 			if t.Category != category || t.hasTag(c.cfg.DeliveredTag) || !t.ready() {
 				continue
 			}
-			if t.completedAt().Before(*c.cfg.CompletedAfter) {
+			if time.Unix(t.AddedOn, 0).Before(*c.cfg.DeliverSince) {
 				skipped++
 				continue
 			}
@@ -159,7 +159,7 @@ func (c *Courier) scan(ctx context.Context) error {
 		}
 	}
 	if skipped != c.skipped && skipped > 0 {
-		slog.Info("skipped torrents completed before completed_after", "count", skipped, "completed_after", *c.cfg.CompletedAfter)
+		slog.Info("skipped torrents added before deliver_since", "count", skipped, "deliver_since", *c.cfg.DeliverSince)
 	}
 	c.skipped = skipped
 	// 忘记已从 qbit 移除的种子。

@@ -23,8 +23,7 @@ type Torrent struct {
 	Tags     string `json:"tags"`
 	SavePath string `json:"save_path"`
 
-	AddedOn      int64 `json:"added_on"`
-	CompletionOn int64 `json:"completion_on"`
+	AddedOn int64 `json:"added_on"`
 }
 
 type TorrentFile struct {
@@ -41,14 +40,6 @@ func (t *Torrent) hasTag(tag string) bool {
 		}
 	}
 	return false
-}
-
-// completedAt 返回完成时间；qbit 没有记录时使用添加时间。
-func (t *Torrent) completedAt() time.Time {
-	if t.CompletionOn > 0 {
-		return time.Unix(t.CompletionOn, 0)
-	}
-	return time.Unix(t.AddedOn, 0)
 }
 
 // ready 只接受文件已稳定的完成状态；moving、checkingUP、missingFiles 等留待下一轮。
